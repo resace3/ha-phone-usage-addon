@@ -7,6 +7,8 @@ Two HTTP servers:
            Assistant Ingress, which does its own authentication.
 """
 
+import hmac
+import html
 import json
 import logging
 import os
@@ -66,13 +68,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _authorised(self):
-        if not self.require_token:
-            return True
+    def _token_ok(self):
         if not TOKEN:
             return False
-        header = self.headers.get("Authorization", "")
-        return header == f"Bearer {TOKEN}"
+        # compare_digest, not ==: a short-circuiting comparison leaks the
+        # token prefix through response timing.
+        # Compare bytes: compare_digest raises TypeError on non-ASCII str, so
+        # a header with one stray Unicode byte would 500 instead of 401.
+        supplied = self.headers.get("Authorization", "").encode("utf-8", "ignore")
+        expected = ("Bearer " + TOKEN).encode("utf-8")
+        return hmac.compare_digest(supplied, expected)
+
+    def _authorised(self):
+        """Reads: Ingress is already authenticated by Home Assistant."""
+        return True if not self.require_token else self._token_ok()
+
+    def _authorised_write(self):
+        """Writes: always require the token, on every port.
+
+        Ingress authenticates the *user*, but any logged-in HA account could
+        otherwise inject fabricated usage data into the store.
+        """
+        return self._token_ok()
 
     # ---------- routes ----------
 
@@ -80,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path.rstrip("/")
         if path not in ("/v1/events", "/v1/events/batch"):
             return self._send(404, {"error": "not found"})
-        if not self._authorised():
+        if not self._authorised_write():
             return self._send(401, {"error": "unauthorised"})
 
         length = int(self.headers.get("Content-Length") or 0)
@@ -108,7 +125,12 @@ class Handler(BaseHTTPRequestHandler):
             result["daily_in"],
         )
 
-        if PUBLISH_SENSORS:
+        # Only publish on the final batch of a run. A 10-batch backfill was
+        # firing 10 threads x 6 HTTP calls at the Core API for one answer.
+        index = payload.get("batch_index")
+        total = payload.get("batch_total")
+        is_last = not isinstance(index, int) or not isinstance(total, int) or index >= total - 1
+        if PUBLISH_SENSORS and is_last:
             threading.Thread(target=self._publish, daemon=True).start()
 
         return self._send(200, {"status": "ok", **result})
@@ -166,8 +188,11 @@ class Handler(BaseHTTPRequestHandler):
         s = STORE.status()
         summ = STORE.summary(today())
         apps = STORE.current_apps(8)["apps"]
+        # Package names originate off-device. Escaping them is the difference
+        # between a status page and a stored-XSS sink inside the HA frontend.
         rows = "".join(
-            f"<tr><td>{a['pkg']}</td><td style='text-align:right'>{a['minutes']}</td></tr>"
+            f"<tr><td>{html.escape(a['pkg'])}</td>"
+            f"<td style='text-align:right'>{a['minutes']}</td></tr>"
             for a in apps
         ) or "<tr><td colspan='2'>no data yet</td></tr>"
         last = (

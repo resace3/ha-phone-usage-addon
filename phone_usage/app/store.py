@@ -93,7 +93,9 @@ class Store:
         now = int(time.time() * 1000)
 
         with self._lock, self._connect() as c:
-            before = c.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]
+            # total_changes is O(1). COUNT(*) here was a full table scan on
+            # every batch — fine at 17k rows, quadratic misery at a million.
+            before = c.total_changes
 
             c.executemany(
                 "INSERT OR IGNORE INTO events (device_id, ts, type, pkg, cls, extra) "
@@ -110,6 +112,9 @@ class Store:
                     for e in events
                 ],
             )
+
+            # Counted before the daily upsert, so daily writes cannot inflate it.
+            new = c.total_changes - before
 
             c.executemany(
                 "INSERT INTO daily (device_id, pkg, begin_ts, end_ts, last_used, fg_ms, visible_ms, updated_at) "
@@ -132,9 +137,6 @@ class Store:
                     for d in daily
                 ],
             )
-
-            after = c.execute("SELECT COUNT(*) AS n FROM events").fetchone()["n"]
-            new = after - before
 
             c.execute(
                 "INSERT INTO batches (device_id, received_at, sent_at, batch_index, batch_total, "
