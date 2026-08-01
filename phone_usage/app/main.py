@@ -136,14 +136,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, {"status": "ok", **result})
 
     def _publish(self):
-        try:
-            sensors.publish(
-                STORE.summary(today()),
-                STORE.current_apps(10)["apps"],
-                STORE.status(),
-            )
-        except Exception:  # noqa: BLE001
-            log.exception("sensor publish failed")
+        publish_sensors()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -236,6 +229,33 @@ class IngressHandler(Handler):
     require_token = False
 
 
+def publish_sensors():
+    try:
+        sensors.publish(
+            STORE.summary(today()),
+            STORE.current_apps(10)["apps"],
+            STORE.status(),
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("sensor publish failed")
+
+
+def sensor_loop():
+    """Republish the summary sensors on a timer.
+
+    States created through the Core REST API are ephemeral: they have no
+    backing integration, so Home Assistant drops them on every restart.
+    Publishing only after an ingest meant the sensors stayed missing until
+    the next sync — up to three hours — silently breaking anything that
+    referenced them. The first pass is delayed so HA has finished starting.
+    """
+    time.sleep(60)
+    while True:
+        if PUBLISH_SENSORS:
+            publish_sensors()
+        time.sleep(300)
+
+
 def purge_loop():
     while True:
         time.sleep(6 * 3600)
@@ -259,6 +279,7 @@ def main():
         log.warning("no token configured — ingest will reject every request")
 
     threading.Thread(target=purge_loop, daemon=True).start()
+    threading.Thread(target=sensor_loop, daemon=True).start()
     threading.Thread(target=serve, args=(8098, IngressHandler), daemon=True).start()
     log.info("ingest listening on :8099, ingress UI on :8098")
     serve(8099, Handler)

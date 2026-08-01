@@ -71,6 +71,13 @@ overlapping bucket instead would sum two ~24 h periods into one date.
 - `sensor.phone_top_app_today` — attributes include the top-10 list
 - `sensor.phone_usage_last_ingest` — attributes include stored row counts
 
+### Sensors are republished every 5 minutes
+
+These states are created through the Core REST API, which makes them
+*ephemeral* — Home Assistant discards them on restart because no integration
+owns them. A timer republishes them every 5 minutes so they reappear shortly
+after any restart, rather than staying missing until the next phone sync.
+
 ## Deduplication
 
 The events primary key is `(device_id, ts, type, pkg, cls)`, so a replayed
