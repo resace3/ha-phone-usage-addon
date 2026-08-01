@@ -39,6 +39,7 @@ All query routes are available on both ports (token required on 8099 only).
 | `GET /v1/status` | Row counts, oldest/newest event, DB size, devices. |
 | `GET /v1/summary?date=YYYY-MM-DD` | Screen time, unlocks, glances, notifications, switches. |
 | `GET /v1/apps?date=YYYY-MM-DD` or `?days=N` | Per-app foreground minutes. |
+| `GET /v1/apps?window=current` | Per-app minutes for the open daily bucket ("today so far"). |
 | `GET /v1/timeline?date=YYYY-MM-DD` | Foreground segments for the day. |
 
 ### Which number to trust
@@ -52,6 +53,14 @@ is package-level only: the public `UsageEvents` API does not expose
 `taskRootPackage` (only `dumpsys` does). Use the timeline for sequence and
 shape, `/v1/apps` for magnitude. Getting this backwards understates
 in-app-browser-heavy apps several-fold.
+
+### Daily buckets do not start at midnight
+
+Android's `INTERVAL_DAILY` buckets begin whenever the previous one rolled over —
+often mid-morning — and the current one stays open. `?date=` therefore selects
+buckets that *started* on that date, not buckets covering it. For "today so
+far", use `?window=current`, which reads the single open bucket. Matching every
+overlapping bucket instead would sum two ~24 h periods into one date.
 
 ## Sensors published
 

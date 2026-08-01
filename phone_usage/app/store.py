@@ -247,6 +247,41 @@ class Store:
             for r in rows
         ]
 
+    def current_apps(self, limit=25):
+        """Per-app totals from the daily bucket that contains *now*.
+
+        Android's daily buckets do not align to midnight — the open one may
+        have started yesterday. Selecting by calendar day therefore misses it
+        entirely, and selecting every overlapping bucket double-counts two
+        ~24h periods into one date. Neither is what "today so far" means, so
+        this picks the single open bucket, which is Android's own accounting.
+        """
+        now = int(time.time() * 1000)
+        with self._connect() as c:
+            row = c.execute(
+                "SELECT MAX(begin_ts) AS b FROM daily WHERE begin_ts <= ?", (now,)
+            ).fetchone()
+            if not row or row["b"] is None:
+                return {"window_begin": None, "window_end": None, "apps": []}
+            begin = row["b"]
+            rows = c.execute(
+                "SELECT pkg, fg_ms, last_used, end_ts FROM daily "
+                "WHERE begin_ts = ? AND fg_ms > 0 ORDER BY fg_ms DESC LIMIT ?",
+                (begin, limit),
+            ).fetchall()
+        return {
+            "window_begin": begin,
+            "window_end": rows[0]["end_ts"] if rows else None,
+            "apps": [
+                {
+                    "pkg": r["pkg"],
+                    "minutes": round((r["fg_ms"] or 0) / 60000, 1),
+                    "last_used": r["last_used"],
+                }
+                for r in rows
+            ],
+        }
+
     def timeline(self, date_str, min_seconds=5):
         """Foreground segments for a calendar day, replayed from events."""
         begin, end = self.day_bounds(date_str)

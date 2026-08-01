@@ -1,5 +1,5 @@
 name: Phone Usage Collector
-version: "0.1.0"
+version: "0.1.1"
 slug: phone_usage
 description: Ingests Android usage-stats batches from the collector app and serves a read-only query API.
 url: https://github.com/resace3/ha-phone-usage-addon

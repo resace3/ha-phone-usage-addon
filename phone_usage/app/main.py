@@ -115,8 +115,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _publish(self):
         try:
-            begin, end = STORE.day_bounds(today())
-            sensors.publish(STORE.summary(today()), STORE.apps(begin, end, 10), STORE.status())
+            sensors.publish(
+                STORE.summary(today()),
+                STORE.current_apps(10)["apps"],
+                STORE.status(),
+            )
         except Exception:  # noqa: BLE001
             log.exception("sensor publish failed")
 
@@ -146,6 +149,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, STORE.timeline(qs.get("date", [today()])[0]))
 
         if path == "/v1/apps":
+            if qs.get("window", [""])[0] == "current":
+                return self._send(200, STORE.current_apps(int(qs.get("limit", ["25"])[0])))
             if "date" in qs:
                 begin, end = STORE.day_bounds(qs["date"][0])
             else:
@@ -160,8 +165,7 @@ class Handler(BaseHTTPRequestHandler):
     def _status_page(self):
         s = STORE.status()
         summ = STORE.summary(today())
-        begin, end = STORE.day_bounds(today())
-        apps = STORE.apps(begin, end, 8)
+        apps = STORE.current_apps(8)["apps"]
         rows = "".join(
             f"<tr><td>{a['pkg']}</td><td style='text-align:right'>{a['minutes']}</td></tr>"
             for a in apps
@@ -196,8 +200,9 @@ td,th{{padding:.4rem .6rem;border-bottom:1px solid #8884;text-align:left}}
 <tr><th>Notifications</th><td style="text-align:right">{summ['notification_interruptions']}</td></tr>
 <tr><th>App switches</th><td style="text-align:right">{summ['app_switches']}</td></tr>
 </table>
-<h3>Top apps today</h3>
+<h3>Top apps &mdash; current daily bucket</h3>
 <table><tr><th>App</th><th style="text-align:right">Minutes</th></tr>{rows}</table>
+<p class="k">Android's daily buckets do not start at midnight, so this window may have opened yesterday.</p>
 <p class="k">Raw events kept {RETENTION_DAYS} days; daily totals kept indefinitely.</p>
 """
 
