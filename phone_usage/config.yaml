@@ -1,0 +1,33 @@
+name: Phone Usage Collector
+version: "0.1.0"
+slug: phone_usage
+description: Ingests Android usage-stats batches from the collector app and serves a read-only query API.
+url: https://github.com/resace3/ha-phone-usage-addon
+arch:
+  - aarch64
+  - amd64
+init: false
+startup: services
+boot: auto
+ingress: true
+ingress_port: 8098
+panel_icon: mdi:cellphone-cog
+panel_title: Phone Usage
+hassio_api: true
+homeassistant_api: true
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: Ingest endpoint for the phone collector app
+map:
+  - addon_config:rw
+options:
+  token: ""
+  retention_days_raw: 90
+  publish_sensors: true
+  log_level: info
+schema:
+  token: password
+  retention_days_raw: int(7,3650)
+  publish_sensors: bool
+  log_level: list(debug|info|warning|error)

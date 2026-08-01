@@ -1,0 +1,238 @@
+"""Phone Usage Collector add-on.
+
+Two HTTP servers:
+  * 8099 — ingest + query, bearer-token authenticated. This is the port the
+           phone talks to (over the tailnet).
+  * 8098 — the same query API plus a status page, served through Home
+           Assistant Ingress, which does its own authentication.
+"""
+
+import json
+import logging
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import sensors
+from store import Store
+
+LOG_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
+
+TOKEN = os.environ.get("PU_TOKEN", "")
+DB_PATH = os.environ.get("PU_DB", "/config/phone_usage.db")
+RETENTION_DAYS = int(os.environ.get("PU_RETENTION_DAYS", "90"))
+PUBLISH_SENSORS = os.environ.get("PU_PUBLISH_SENSORS", "true").lower() == "true"
+
+logging.basicConfig(
+    level=LOG_LEVELS.get(os.environ.get("PU_LOG_LEVEL", "info"), logging.INFO),
+    format="[%(asctime)s] %(levelname)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("phone_usage")
+
+STORE = Store(DB_PATH)
+
+MAX_BODY = 32 * 1024 * 1024  # 32 MB — a full backfill batch is well under 1 MB
+
+
+def today():
+    return time.strftime("%Y-%m-%d")
+
+
+class Handler(BaseHTTPRequestHandler):
+    require_token = True
+    server_version = "PhoneUsage/0.1"
+
+    def log_message(self, fmt, *args):
+        log.debug("%s - %s", self.address_string(), fmt % args)
+
+    # ---------- helpers ----------
+
+    def _send(self, code, obj, content_type="application/json"):
+        if content_type == "application/json":
+            body = json.dumps(obj).encode("utf-8")
+        else:
+            body = obj.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorised(self):
+        if not self.require_token:
+            return True
+        if not TOKEN:
+            return False
+        header = self.headers.get("Authorization", "")
+        return header == f"Bearer {TOKEN}"
+
+    # ---------- routes ----------
+
+    def do_POST(self):
+        path = urlparse(self.path).path.rstrip("/")
+        if path not in ("/v1/events", "/v1/events/batch"):
+            return self._send(404, {"error": "not found"})
+        if not self._authorised():
+            return self._send(401, {"error": "unauthorised"})
+
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_BODY:
+            return self._send(413, {"error": "bad content length"})
+
+        try:
+            # utf-8-sig tolerates a leading BOM; identical to utf-8 otherwise.
+            payload = json.loads(self.rfile.read(length).decode("utf-8-sig"))
+        except Exception as e:  # noqa: BLE001
+            return self._send(400, {"error": f"bad json: {e}"})
+
+        try:
+            result = STORE.ingest(payload)
+        except Exception as e:  # noqa: BLE001
+            log.exception("ingest failed")
+            return self._send(500, {"error": str(e)})
+
+        log.info(
+            "ingested batch %s/%s: %d events (%d new), %d daily rows",
+            payload.get("batch_index"),
+            payload.get("batch_total"),
+            result["events_in"],
+            result["events_new"],
+            result["daily_in"],
+        )
+
+        if PUBLISH_SENSORS:
+            threading.Thread(target=self._publish, daemon=True).start()
+
+        return self._send(200, {"status": "ok", **result})
+
+    def _publish(self):
+        try:
+            begin, end = STORE.day_bounds(today())
+            sensors.publish(STORE.summary(today()), STORE.apps(begin, end, 10), STORE.status())
+        except Exception:  # noqa: BLE001
+            log.exception("sensor publish failed")
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query)
+
+        if path == "/v1/health":
+            return self._send(200, {"status": "ok"})
+
+        if path == "/":
+            if self.require_token and not self._authorised():
+                return self._send(401, {"error": "unauthorised"})
+            return self._send(200, self._status_page(), "text/html; charset=utf-8")
+
+        if not self._authorised():
+            return self._send(401, {"error": "unauthorised"})
+
+        if path == "/v1/status":
+            return self._send(200, STORE.status())
+
+        if path == "/v1/summary":
+            return self._send(200, STORE.summary(qs.get("date", [today()])[0]))
+
+        if path == "/v1/timeline":
+            return self._send(200, STORE.timeline(qs.get("date", [today()])[0]))
+
+        if path == "/v1/apps":
+            if "date" in qs:
+                begin, end = STORE.day_bounds(qs["date"][0])
+            else:
+                days = int(qs.get("days", ["7"])[0])
+                end = int(time.time() * 1000)
+                begin = end - days * 86400000
+            limit = int(qs.get("limit", ["25"])[0])
+            return self._send(200, {"apps": STORE.apps(begin, end, limit)})
+
+        return self._send(404, {"error": "not found"})
+
+    def _status_page(self):
+        s = STORE.status()
+        summ = STORE.summary(today())
+        begin, end = STORE.day_bounds(today())
+        apps = STORE.apps(begin, end, 8)
+        rows = "".join(
+            f"<tr><td>{a['pkg']}</td><td style='text-align:right'>{a['minutes']}</td></tr>"
+            for a in apps
+        ) or "<tr><td colspan='2'>no data yet</td></tr>"
+        last = (
+            time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(s["last_batch_at"] / 1000))
+            if s.get("last_batch_at")
+            else "never"
+        )
+        return f"""<!doctype html><meta charset="utf-8">
+<title>Phone Usage</title>
+<style>
+body{{font-family:system-ui,sans-serif;margin:2rem;max-width:44rem}}
+table{{border-collapse:collapse;width:100%;margin:1rem 0}}
+td,th{{padding:.4rem .6rem;border-bottom:1px solid #8884;text-align:left}}
+.k{{color:#888}}
+</style>
+<h2>Phone usage</h2>
+<p class="k">Last ingest: {last}</p>
+<table>
+<tr><th>Events stored</th><td style="text-align:right">{s['events']}</td></tr>
+<tr><th>Daily rows</th><td style="text-align:right">{s['daily']}</td></tr>
+<tr><th>Batches received</th><td style="text-align:right">{s['batches']}</td></tr>
+<tr><th>Database size</th><td style="text-align:right">{round(s['db_bytes']/1048576,2)} MB</td></tr>
+<tr><th>Devices</th><td style="text-align:right">{len(s['devices'])}</td></tr>
+</table>
+<h3>Today &mdash; {summ['date']}</h3>
+<table>
+<tr><th>Screen on</th><td style="text-align:right">{summ['screen_on_minutes']} min</td></tr>
+<tr><th>Unlocks</th><td style="text-align:right">{summ['unlocks']}</td></tr>
+<tr><th>Glances (no unlock)</th><td style="text-align:right">{summ['glances_without_unlock']}</td></tr>
+<tr><th>Notifications</th><td style="text-align:right">{summ['notification_interruptions']}</td></tr>
+<tr><th>App switches</th><td style="text-align:right">{summ['app_switches']}</td></tr>
+</table>
+<h3>Top apps today</h3>
+<table><tr><th>App</th><th style="text-align:right">Minutes</th></tr>{rows}</table>
+<p class="k">Raw events kept {RETENTION_DAYS} days; daily totals kept indefinitely.</p>
+"""
+
+
+class IngressHandler(Handler):
+    require_token = False
+
+
+def purge_loop():
+    while True:
+        time.sleep(6 * 3600)
+        try:
+            removed = STORE.purge(RETENTION_DAYS)
+            if removed:
+                log.info("purged %d raw events older than %d days", removed, RETENTION_DAYS)
+        except Exception:  # noqa: BLE001
+            log.exception("purge failed")
+
+
+def serve(port, handler_cls):
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), handler_cls)
+    httpd.serve_forever()
+
+
+def main():
+    log.info("database: %s", DB_PATH)
+    log.info("retention: %d days of raw events", RETENTION_DAYS)
+    if not TOKEN:
+        log.warning("no token configured — ingest will reject every request")
+
+    threading.Thread(target=purge_loop, daemon=True).start()
+    threading.Thread(target=serve, args=(8098, IngressHandler), daemon=True).start()
+    log.info("ingest listening on :8099, ingress UI on :8098")
+    serve(8099, Handler)
+
+
+if __name__ == "__main__":
+    main()
